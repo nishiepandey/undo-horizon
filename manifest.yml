@@ -1,0 +1,282 @@
+#
+# marked * re-checked 2026-12-21):
+#   jira:projectPage *    https://developer.atlassian.com/platform/forge/manifest-reference/modules/jira-project-page/
+#                         (Custom UI layouts native|blank; page URL /jira/{projectType}/projects/{key}/apps/{appId}/{envId})
+#   jira:issuePanel       https://developer.atlassian.com/platform/forge/manifest-reference/modules/jira-issue-panel/
+#   webtrigger *          https://developer.atlassian.com/platform/forge/manifest-reference/modules/web-trigger/
+#                         https://developer.atlassian.com/platform/forge/runtime-reference/web-trigger-api/
+#     - urlFormat v2 (installation-based). response type `static`: outputs {key, statusCode, contentType, body}; the
+#       function returns {outputKey}. "Static web triggers are eligible for the Runs on Atlassian program." No dynamic
+#       web trigger remains in this app (the dev-only eval-classify trigger was removed).
+#     - Web trigger URLs are public and not authenticated by Forge: we authenticate with our own bearer token
+#       (sha256 at rest in a KVS secret, constant-time compare).
+#   action / rovo:mcp *   https://developer.atlassian.com/platform/forge/manifest-reference/modules/rovo-action/
+#                         https://developer.atlassian.com/platform/forge/manifest-reference/modules/rovo-mcp/
+#                         https://developer.atlassian.com/platform/forge/read-jira-issues-with-a-rovo-mcp-tool/
+#     - actionVerb GET (read-only); input types string|integer|number|boolean; inputs arrive as top-level payload fields,
+#       context.jira.{projectKey,url,...} only in Atlassian contexts.
+#     - app.rovo {tag<=8, description<=100, keywords total<=50 chars} required for rovo:mcp apps from 2027-01-05.
+#       https://developer.atlassian.com/platform/forge/manifest-reference/  (section "Rovo metadata")
+#   custom entities *     https://developer.atlassian.com/platform/forge/storage-reference/entities-manifest/
+#     - "Once you've deployed your app, any entities or attributes included in your manifest can no longer be deleted."
+#       New attributes may be added: audit-entry gains action/scope/deploymentId/revision.
+#     - Types string|integer|float|boolean|any; index range/partition cannot be `any`; <= 240 KiB per object.
+#   transactions / batch * https://developer.atlassian.com/platform/forge/storage-reference/entities-transactions/
+#                         https://developer.atlassian.com/platform/forge/storage-reference/entities-batch/
+#     - <= 25 ops per transaction, each key once; batch ops <= 25 keys and the WHOLE batch fails on duplicate keys.
+#   versions *            https://developer.atlassian.com/platform/forge/versions/
+#       workflow validator is gone), so the next deploy is a major version: existing installs need
+#       `forge install --upgrade` + admin approval. Fresh installs are unaffected.
+#   resources / CSP       https://developer.atlassian.com/platform/forge/manifest-reference/resources/  (key <= 23 chars)
+#                         https://developer.atlassian.com/platform/forge/manifest-reference/permissions/
+#   Jira REST (scopes per endpoint):
+#     issue GET, mypermissions, project GET, versions list (read:jira-work)
+#                         https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/
+#                         https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-permissions/
+#     issue create/delete, comment add (write:jira-work)
+#                         https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-comments/
+#     version create/delete (manage:jira-project; Administer Projects)
+#                         https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-project-versions/
+
+app:
+  id: ari:cloud:ecosystem::app/242a04c7-7406-4546-84aa-c835f3c10670
+  runtime:
+    name: nodejs22.x
+    memoryMB: 512
+  rovo:
+    tag: undohzn
+    description: Rollback safety verdicts and undo horizons for production deploys recorded in Jira
+    keywords:
+      - rollback
+      - deploy-safety
+      - incident
+  storage:
+    entities:
+      # Head of each deploy ledger (key head:<ledger|sample>:<projectId>); revision is the compare-and-set field.
+      - name: ledger-head
+        attributes:
+          projectId:
+            type: string
+          scope:
+            type: string
+          revision:
+            type: integer
+          entries:
+            type: any
+          updatedAt:
+            type: string
+          updatedBy:
+            type: string
+          retired:
+            type: any
+        indexes:
+          - name: by-project
+            range:
+              - scope
+            partition:
+              - projectId
+      # Append-only audit, one row per ledger change, written in the same transaction as the head CAS.
+      - name: audit-entry
+        attributes:
+          projectId:
+            type: string
+          day:
+            type: string
+          at:
+            type: string
+          by:
+            type: string
+          stepId:
+            type: string
+          env:
+            type: string
+          from:
+            type: string
+          to:
+            type: string
+          reason:
+            type: string
+          action:
+            type: string
+          scope:
+            type: string
+          deploymentId:
+            type: string
+          revision:
+            type: integer
+        indexes:
+          - name: by-project-day
+            range:
+              - at
+            partition:
+              - projectId
+      - name: step-state
+        attributes:
+          projectId:
+            type: string
+          stepId:
+            type: string
+          revision:
+            type: integer
+          ownerId:
+            type: string
+          notAStep:
+            type: any
+          envs:
+            type: any
+        indexes:
+          - name: by-project
+            range:
+              - stepId
+            partition:
+              - projectId
+
+modules:
+  jira:projectPage:
+    - key: undo-horizon-project-page
+      resource: main
+      resolver:
+        function: resolver
+      title: Undo Horizon
+      icon: resource:main;icon.svg
+      layout: native
+
+  jira:issuePanel:
+    - key: undo-horizon-issue-panel
+      resource: main
+      resolver:
+        function: resolver
+      title: Undo Horizon
+      icon: resource:main;icon.svg
+
+  webtrigger:
+    - key: ingest-deployment
+      function: ingest-fn
+      urlFormat: v2
+      response:
+        type: static
+        outputs:
+          - key: created
+            statusCode: 201
+            contentType: application/json
+            body: '{"ok":true,"message":"Deployment recorded. See Undo Horizon > CI setup for the id and ledger revision."}'
+          - key: bad-request
+            statusCode: 400
+            contentType: application/json
+            body: '{"ok":false,"error":"BAD_REQUEST","message":"POST one Deployment as a JSON object to this URL with ?project=<KEY>"}'
+          - key: invalid
+            statusCode: 400
+            contentType: application/json
+            body: '{"ok":false,"error":"INVALID","message":"The deployment failed validation. A project admin can see each rejected field in Undo Horizon > CI setup > Last delivery."}'
+          - key: unauthorized
+            statusCode: 401
+            contentType: application/json
+            body: '{"ok":false,"error":"UNAUTHORIZED","message":"Missing or invalid bearer token for this project"}'
+          - key: conflict
+            statusCode: 409
+            contentType: application/json
+            body: '{"ok":false,"error":"CONFLICT","message":"A deploy with this id, or with this service and seq, is already in the ledger"}'
+          - key: too-large
+            statusCode: 413
+            contentType: application/json
+            body: '{"ok":false,"error":"TOO_LARGE","message":"Request body exceeds 1 MiB"}'
+          - key: ledger-full
+            statusCode: 422
+            contentType: application/json
+            body: '{"ok":false,"error":"LEDGER_FULL","message":"The project ledger holds the maximum of 500 deploys; delete old ones in Undo Horizon first"}'
+          - key: busy
+            statusCode: 503
+            contentType: application/json
+            body: '{"ok":false,"error":"BUSY","message":"The ledger was being changed concurrently; retry"}'
+          - key: server-error
+            statusCode: 500
+            contentType: application/json
+            body: '{"ok":false,"error":"INTERNAL","message":"Undo Horizon could not process the request"}'
+
+  action:
+    - key: assess-rollback
+      name: Assess rollback safety
+      function: mcp-assess-rollback
+      actionVerb: GET
+      description: >-
+        Read-only. Says whether rolling back one deploy of a service is SAFE, PARTIAL, UNKNOWN or UNSAFE, from the
+        Undo Horizon deploy ledger of a Jira project, with reasons, safest paths, digest and a page link.
+      inputs:
+        projectKey:
+          title: Project key
+          type: string
+          required: true
+          description: The Jira project key, for example OPS.
+        service:
+          title: Service
+          type: string
+          required: true
+          description: Service name exactly as recorded in the ledger, for example checkout.
+        deploymentId:
+          title: Deploy to undo
+          type: string
+          required: true
+          description: Ledger id of the deploy to roll back, for example checkout#1432.
+        source:
+          title: Ledger
+          type: string
+          required: false
+          description: ledger (default, the project's recorded deploys) or sample (the project's Undo Horizon sample).
+    - key: undo-horizon
+      name: Show undo horizon
+      function: mcp-undo-horizon
+      actionVerb: GET
+      description: >-
+        Read-only. For one service in a Jira project's Undo Horizon ledger, shows how far back a rollback is still
+        safe, which deploy closed that horizon and why, and the verdict for undoing each deploy.
+      inputs:
+        projectKey:
+          title: Project key
+          type: string
+          required: true
+          description: The Jira project key, for example OPS.
+        service:
+          title: Service
+          type: string
+          required: true
+          description: Service name exactly as recorded in the ledger, for example checkout.
+        source:
+          title: Ledger
+          type: string
+          required: false
+          description: ledger (default, the project's recorded deploys) or sample (the project's Undo Horizon sample).
+
+  rovo:mcp:
+    - key: undo-horizon-mcp
+      name: Undo Horizon
+      tools:
+        - assess-rollback
+        - undo-horizon
+
+  function:
+    - key: resolver
+      handler: index.resolver
+    - key: ingest-fn
+      handler: index.ingest
+    - key: mcp-assess-rollback
+      handler: index.assessRollback
+    - key: mcp-undo-horizon
+      handler: index.undoHorizonTool
+
+resources:
+  - key: main
+    path: static/ui/build
+
+permissions:
+  scopes:
+    # Issues, mypermissions, projects, versions list.
+    - read:jira-work
+    - write:jira-work
+    # Assignee display on issue chips.
+    - read:jira-user
+    # Create/delete the "Undo Horizon sample" fix version (POST/DELETE /rest/api/3/version).
+    - manage:jira-project
+    - storage:app
+  content:
+    styles:
+      - unsafe-inline

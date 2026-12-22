@@ -1,0 +1,29 @@
+{
+  "name": "undo-horizon",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "commonjs",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run --dir test --pool=forks --maxWorkers=1",
+    "test:engine": "vitest run test/engine --pool=forks --maxWorkers=1",
+    "lint": "forge lint",
+    "test:forge": "vitest run test/forge --pool=forks --maxWorkers=1"
+  },
+  "engines": {
+    "node": ">=22.23.4"
+  },
+  "dependencies": {
+    "@forge/api": "^8.6.1",
+    "@forge/kvs": "^2.1.5",
+    "@forge/resolver": "^2.0.2"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "fast-check": "^5.0.1",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2",
+    "yaml": "^2.9.1"
+  }
+}
